@@ -10,9 +10,6 @@ header('Content-Type: application/json');
 
 require_once __DIR__ . '/../../src/db.php';
 
-/**
- * Helper to send a JSON response with an HTTP status code and exit.
- */
 function sendResponse(int $statusCode, mixed $data): never
 {
     http_response_code($statusCode);
@@ -20,9 +17,6 @@ function sendResponse(int $statusCode, mixed $data): never
     exit;
 }
 
-/**
- * Helper to parse incoming JSON request body.
- */
 function getJsonBody(): array
 {
     $raw = file_get_contents('php://input');
@@ -31,26 +25,36 @@ function getJsonBody(): array
     }
     $data = json_decode($raw, true);
     if (!is_array($data)) {
-        sendResponse(400, ['error' => 'Invalid JSON payload']);
+        sendResponse(422, ['error' => 'Invalid JSON payload']);
     }
     return $data;
+}
+
+function parsePositiveInt(mixed $value): ?int
+{
+    if ($value === null || $value === '' || is_bool($value)) {
+        return null;
+    }
+    $id = filter_var($value, FILTER_VALIDATE_INT);
+    if ($id === false || $id <= 0) {
+        return null;
+    }
+    return $id;
 }
 
 try {
     $pdo = db();
     $method = $_SERVER['REQUEST_METHOD'];
-    $id = isset($_GET['id']) ? filter_var($_GET['id'], FILTER_VALIDATE_INT) : null;
-
-    // If ?id= was provided in the query string, ensure it is a valid positive integer
-    if (isset($_GET['id']) && ($id === false || $id <= 0)) {
-        sendResponse(400, ['error' => 'Invalid product ID']);
-    }
 
     switch ($method) {
         case 'GET':
-            if ($id !== null) {
-                // Fetch a single product
-                $stmt = $pdo->prepare('SELECT * FROM products WHERE id = :id');
+            if (isset($_GET['id'])) {
+                $id = parsePositiveInt($_GET['id']);
+                if ($id === null) {
+                    sendResponse(404, ['error' => 'Product not found']);
+                }
+
+                $stmt = $pdo->prepare('SELECT id, name, price, stock FROM products WHERE id = :id');
                 $stmt->execute([':id' => $id]);
                 $product = $stmt->fetch(PDO::FETCH_ASSOC);
 
@@ -59,8 +63,7 @@ try {
                 }
                 sendResponse(200, $product);
             } else {
-                // List all products
-                $stmt = $pdo->query('SELECT * FROM products ORDER BY id ASC');
+                $stmt = $pdo->query('SELECT id, name, price, stock FROM products ORDER BY id ASC');
                 $products = $stmt->fetchAll(PDO::FETCH_ASSOC);
                 sendResponse(200, $products);
             }
@@ -69,47 +72,45 @@ try {
         case 'POST':
             $data = getJsonBody();
 
-            // Validate required fields (Adjust fields to match your README/schema)
-            $name = trim((string)($data['name'] ?? ''));
+            $name = isset($data['name']) && is_string($data['name']) ? trim($data['name']) : '';
             $price = $data['price'] ?? null;
-            $description = trim((string)($data['description'] ?? ''));
             $stock = $data['stock'] ?? 0;
 
-            if ($name === '' || $price === null || !is_numeric($price) || (float)$price < 0) {
-                sendResponse(400, ['error' => 'Valid name and non-negative price are required']);
+            if ($name === '' || mb_strlen($name) > 100) {
+                sendResponse(422, ['error' => 'Invalid product name']);
             }
-            if (!is_numeric($stock) || (int)$stock < 0) {
-                sendResponse(400, ['error' => 'Stock must be a non-negative integer']);
+            if ($price === null || is_bool($price) || !is_numeric($price) || (float)$price < 0) {
+                sendResponse(422, ['error' => 'Invalid product price']);
+            }
+            if (is_bool($stock) || !is_numeric($stock) || (int)$stock < 0 || (string)(int)$stock !== trim((string)$stock)) {
+                sendResponse(422, ['error' => 'Invalid product stock']);
             }
 
             $stmt = $pdo->prepare(
-                'INSERT INTO products (name, description, price, stock) 
-                 VALUES (:name, :description, :price, :stock)'
+                'INSERT INTO products (name, price, stock) VALUES (:name, :price, :stock)'
             );
             $stmt->execute([
-                ':name'        => $name,
-                ':description' => $description,
-                ':price'       => (float)$price,
-                ':stock'       => (int)$stock,
+                ':name'  => $name,
+                ':price' => (float)$price,
+                ':stock' => (int)$stock,
             ]);
 
             $newId = (int)$pdo->lastInsertId();
-
-            // Fetch and return the newly created resource
-            $fetchStmt = $pdo->prepare('SELECT * FROM products WHERE id = :id');
+            $fetchStmt = $pdo->prepare('SELECT id, name, price, stock FROM products WHERE id = :id');
             $fetchStmt->execute([':id' => $newId]);
-            $createdProduct = $fetchStmt->fetch(PDO::FETCH_ASSOC);
+            $created = $fetchStmt->fetch(PDO::FETCH_ASSOC);
 
-            sendResponse(201, $createdProduct ?: ['id' => $newId]);
+            sendResponse(201, $created ?: ['id' => $newId, 'name' => $name, 'price' => (float)$price, 'stock' => (int)$stock]);
             break;
 
         case 'PUT':
+            $data = getJsonBody();
+            $id = parsePositiveInt($_GET['id'] ?? ($data['id'] ?? null));
             if ($id === null) {
-                sendResponse(400, ['error' => 'Product ID is required for update']);
+                sendResponse(400, ['error' => 'Valid product ID is required']);
             }
 
-            // Check if product exists first
-            $checkStmt = $pdo->prepare('SELECT * FROM products WHERE id = :id');
+            $checkStmt = $pdo->prepare('SELECT id, name, price, stock FROM products WHERE id = :id');
             $checkStmt->execute([':id' => $id]);
             $existing = $checkStmt->fetch(PDO::FETCH_ASSOC);
 
@@ -117,42 +118,52 @@ try {
                 sendResponse(404, ['error' => 'Product not found']);
             }
 
-            $data = getJsonBody();
+            $name = array_key_exists('name', $data)
+                ? (is_string($data['name']) ? trim($data['name']) : '')
+                : (string)$existing['name'];
+            $price = array_key_exists('price', $data) ? $data['price'] : $existing['price'];
+            $stock = array_key_exists('stock', $data) ? $data['stock'] : $existing['stock'];
 
-            // Fall back to existing values if partial updates are allowed, or enforce full payload per README
-            $name = isset($data['name']) ? trim((string)$data['name']) : $existing['name'];
-            $description = isset($data['description']) ? trim((string)$data['description']) : $existing['description'];
-            $price = $data['price'] ?? $existing['price'];
-            $stock = $data['stock'] ?? $existing['stock'];
-
-            if ($name === '' || !is_numeric($price) || (float)$price < 0) {
-                sendResponse(400, ['error' => 'Valid name and non-negative price are required']);
+            if ($name === '' || mb_strlen($name) > 100) {
+                sendResponse(422, ['error' => 'Invalid product name']);
             }
-            if (!is_numeric($stock) || (int)$stock < 0) {
-                sendResponse(400, ['error' => 'Stock must be a non-negative integer']);
+            if ($price === null || is_bool($price) || !is_numeric($price) || (float)$price < 0) {
+                sendResponse(422, ['error' => 'Invalid product price']);
+            }
+            if (is_bool($stock) || !is_numeric($stock) || (int)$stock < 0 || (string)(int)$stock !== trim((string)$stock)) {
+                sendResponse(422, ['error' => 'Invalid product stock']);
             }
 
             $stmt = $pdo->prepare(
-                'UPDATE products 
-                 SET name = :name, description = :description, price = :price, stock = :stock 
-                 WHERE id = :id'
+                'UPDATE products SET name = :name, price = :price, stock = :stock WHERE id = :id'
             );
             $stmt->execute([
-                ':name'        => $name,
-                ':description' => $description,
-                ':price'       => (float)$price,
-                ':stock'       => (int)$stock,
-                ':id'          => $id,
+                ':name'  => $name,
+                ':price' => (float)$price,
+                ':stock' => (int)$stock,
+                ':id'    => $id,
             ]);
 
-            $fetchStmt = $pdo->prepare('SELECT * FROM products WHERE id = :id');
+            $fetchStmt = $pdo->prepare('SELECT id, name, price, stock FROM products WHERE id = :id');
             $fetchStmt->execute([':id' => $id]);
-            sendResponse(200, $fetchStmt->fetch(PDO::FETCH_ASSOC));
+            $updated = $fetchStmt->fetch(PDO::FETCH_ASSOC);
+
+            sendResponse(200, $updated);
             break;
 
         case 'DELETE':
+            $rawBody = file_get_contents('php://input');
+            $bodyData = [];
+            if ($rawBody !== false && trim($rawBody) !== '') {
+                $decoded = json_decode($rawBody, true);
+                if (is_array($decoded)) {
+                    $bodyData = $decoded;
+                }
+            }
+
+            $id = parsePositiveInt($_GET['id'] ?? ($bodyData['id'] ?? null));
             if ($id === null) {
-                sendResponse(400, ['error' => 'Product ID is required for deletion']);
+                sendResponse(400, ['error' => 'Valid product ID is required']);
             }
 
             $stmt = $pdo->prepare('DELETE FROM products WHERE id = :id');
@@ -162,7 +173,6 @@ try {
                 sendResponse(404, ['error' => 'Product not found']);
             }
 
-            // Use 200 with JSON message or 204 No Content depending on your README contract
             sendResponse(200, ['deleted' => true, 'id' => $id]);
             break;
 
